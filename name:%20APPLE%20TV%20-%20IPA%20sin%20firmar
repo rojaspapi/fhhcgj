@@ -1,0 +1,114 @@
+ workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-tv-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar proyecto (carpeta o ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_project() {
+            find "$1" -name 'ThreeOneOSFive.xcodeproj' -type d -not -path '*/build/*' -not -path '*/.git/*' -print -quit
+          }
+          PROJ="$(find_project .)"
+          if [[ -z "$PROJ" ]]; then
+            echo "No hay carpeta .xcodeproj en el repositorio; buscando un ZIP del proyecto."
+            CHOSEN=""
+            while IFS= read -r Z; do
+              if ! unzip -tq "$Z" >/dev/null 2>&1; then
+                echo "Se ignora (no es un ZIP válido o se subió incompleto): $Z"
+                continue
+              fi
+              if unzip -Z1 "$Z" | grep -q 'ThreeOneOSFive.xcodeproj/project.pbxproj$'; then
+                echo "ZIP con el proyecto: $Z"
+                CHOSEN="$Z"
+              else
+                echo "Se ignora (no contiene el proyecto): $Z"
+              fi
+            done < <(find . -type f -iname '*.zip' -not -path './.git/*' | sort -V)
+            if [[ -z "$CHOSEN" ]]; then
+              echo "::error::No se encontró ThreeOneOSFive.xcodeproj ni un ZIP válido que lo contenga. Sube APPLE-TV-iPhone-v9.zip a la raíz del repositorio."
+              ls -la
+              exit 1
+            fi
+            echo "Usando: $CHOSEN"
+            rm -rf "$RUNNER_TEMP/src"
+            mkdir -p "$RUNNER_TEMP/src"
+            unzip -q "$CHOSEN" -d "$RUNNER_TEMP/src"
+            PROJ="$(find_project "$RUNNER_TEMP/src")"
+          fi
+          PROJ_DIR="$(cd "$(dirname "$PROJ")" && pwd)"
+          echo "Proyecto: $PROJ_DIR"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
+
+      - name: Verificar estructura del proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJ_DIR"
+          ls -la
+          xcodebuild -version
+          xcodebuild -list -project ThreeOneOSFive.xcodeproj
+
+      - name: Compilar para iOS (sin firma)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJ_DIR"
+          xcodebuild build \
+            -project ThreeOneOSFive.xcodeproj \
+            -scheme "3105" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" || {
+              echo "================ ERRORES DE COMPILACIÓN ================"
+              grep -E "error:|\*\* BUILD FAILED" "$RUNNER_TEMP/xcodebuild.log" | head -60 || true
+              exit 65
+            }
+
+      - name: Crear IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$(find "$RUNNER_TEMP/build/Build/Products/Release-iphoneos" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          if [[ -z "$APP" ]]; then
+            echo "::error::Xcode terminó sin generar el archivo .app esperado."
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/APPLE-TV-unsigned.ipa" Payload
+          test -s "$GITHUB_WORKSPACE/APPLE-TV-unsigned.ipa"
+
+      - name: Subir registro si falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: Subir IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: APPLE-TV-unsigned
+          path: APPLE-TV-unsigned.ipa
+          if-no-files-found: error
